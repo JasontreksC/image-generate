@@ -1,0 +1,59 @@
+services:
+  comfyui:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        CUDA_BASE_IMAGE: ${CUDA_BASE_IMAGE:-nvidia/cuda:13.0.3-devel-ubuntu24.04}
+        PYTORCH_INDEX_URL: ${PYTORCH_INDEX_URL:-https://download.pytorch.org/whl/cu130}
+        COMFYUI_REF: ${COMFYUI_REF:-master}
+    image: comfyui-minimax-h3-gb10:latest
+    container_name: comfyui-minimax-h3
+    restart: unless-stopped
+    shm_size: "16gb"
+    security_opt:
+      - label=disable
+    environment:
+      - NVIDIA_VISIBLE_DEVICES=all
+      - NVIDIA_DRIVER_CAPABILITIES=compute,utility
+      - COMFYUI_EXTRA_ARGS=${COMFYUI_EXTRA_ARGS:---disable-mmap --disable-dynamic-vram}
+    expose:
+      - "8188"
+    volumes:
+      - ./data/models:/app/ComfyUI/models
+      - ./data/custom_nodes:/app/ComfyUI/custom_nodes
+      - ./data/input:/app/ComfyUI/input
+      - ./data/output:/app/ComfyUI/output
+      - ./data/user:/app/ComfyUI/user
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    networks:
+      - comfy_net
+
+  cloudflared:
+    image: cloudflare/cloudflared:latest
+    container_name: comfyui-trycloudflare
+    restart: unless-stopped
+    security_opt:
+      - label=disable
+    command:
+      - tunnel
+      - --no-autoupdate
+      - --protocol
+      - ${CLOUDFLARED_PROTOCOL:-http2}
+      - --url
+      - http://comfyui:8188
+    depends_on:
+      comfyui:
+        condition: service_healthy
+    networks:
+      - comfy_net
+
+networks:
+  comfy_net:
+    driver: bridge

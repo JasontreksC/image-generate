@@ -3,20 +3,25 @@
 NVIDIA GB10 기반 Dell Pro(`aarch64` / ARM64, Blackwell `sm_121`, 128 GB 통합 메모리) **Ubuntu 환경**에서 **ComfyUI + MiniMax-H3-Image**를 Docker Compose로 바로 구동하는 배포 패키지입니다.
 
 - **대상 OS**: Ubuntu 24.04 / NVIDIA DGX OS (Debian 계열 호환)
-- **네트워크 보안**: 호스트 외부 포트(`ufw` 포함)를 **단 하나도 열지 않으며**, `cloudflare/cloudflared` 임시 무료 터널(`trycloudflare.com`)로만 접근합니다.
+- **네트워크 보안**: 호스트 외부 포트(`ufw` 포함)를 **단 하나도 열지 않으며**, **Cloudflare Named Tunnel(`CLOUDFLARED_TUNNEL_TOKEN`)**로 본인 도메인에 안전하게 연결합니다.
 
 ---
 
 ## 빠른 시작
 
-Dell Pro 서버에서 저장소를 받은 뒤 아래 명령을 실행하세요.
-
-```bash
-chmod +x setup.sh docker/entrypoint.sh scripts/*.sh
-./setup.sh
-```
-
-완료되면 콘솔에 임시 접속 URL(`https://xxxx.trycloudflare.com`)이 출력됩니다.
+1. **Cloudflare Zero Trust 대시보드 설정**
+   - **Networks → Tunnels**에서 터널을 생성하고 토큰을 복사합니다.
+   - **Public Hostname** 추가 시 Service를 아래처럼 지정합니다.
+     - Type: `HTTP`
+     - URL: **`comfyui:8188`**
+2. **토큰 설정** (`.env` 또는 `tunnel_token.txt`)
+   - `.env`에 `CLOUDFLARED_TUNNEL_TOKEN=<토큰>` 추가 (또는 프로젝트 루트의 `tunnel_token.txt`에 저장)
+   - Hugging Face 토큰도 `.env`의 `HF_TOKEN=` 또는 `hf_token.txt`에 저장 가능
+3. **실행**
+   ```bash
+   chmod +x setup.sh docker/entrypoint.sh scripts/*.sh
+   ./setup.sh
+   ```
 
 - Docker가 설치되지 않은 신규 Ubuntu 환경이면 공식 Docker CE + Compose v2와 NVIDIA Container Toolkit을 `DEBIAN_FRONTEND=noninteractive apt-get`으로 자동 설치합니다.
 - `docker.io`만 설치되어 있고 `docker compose`가 없는 경우 기존 데몬을 건드리지 않고 `docker-compose-v2`를 추가 설치합니다.
@@ -55,8 +60,11 @@ chmod +x setup.sh docker/entrypoint.sh scripts/*.sh
 ## 운영 명령어
 
 ```bash
-# 현재 임시 터널 URL 다시 확인 (어느 디렉터리에서 실행해도 동작)
+# Cloudflare 터널 연결 상태 확인 (어느 디렉터리에서 실행해도 동작)
 ./scripts/tunnel_url.sh --once
+
+# cloudflared만 재적용 (토큰/프로토콜 변경 시, comfyui 재빌드 불필요)
+docker compose up -d --force-recreate cloudflared
 
 # 로그 보기
 docker compose logs -f
@@ -70,21 +78,19 @@ docker compose down
 
 ---
 
-## Hugging Face 토큰 설정 & 보안
+## 토큰 관리 & 보안
 
-- `scripts/download_models.sh`는 다음 우선순위로 토큰을 사용합니다:
+- **Cloudflare Tunnel 토큰 우선순위** (`setup.sh`):
+  1. 환경 변수 `CLOUDFLARED_TUNNEL_TOKEN`
+  2. `.env` 파일의 `CLOUDFLARED_TUNNEL_TOKEN=`
+  3. 프로젝트 루트의 `tunnel_token.txt` (앞뒤 공백/개행 자동 제거, 값은 로그에 출력하지 않음)
+- **Hugging Face 토큰 우선순위** (`scripts/download_models.sh`):
   1. 환경 변수 `HF_TOKEN`
   2. `.env` 파일의 `HF_TOKEN=`
-  3. 프로젝트 루트의 `hf_token.txt` (앞뒤 공백/개행 자동 제거, 값은 로그에 출력하지 않음)
-- `.gitignore`에 `.env`, `hf_token.txt`, `data/`, `*.part`가 포함되어 있어 실수로 Git에 커밋되지 않습니다.
-
----
-
-## 아키텍처 & 보안 주의사항
-
+  3. 프로젝트 루트의 `hf_token.txt`
+- `.gitignore`에 `.env`, `hf_token.txt`, `tunnel_token.txt`, `data/`, `*.part`가 포함되어 있어 실수로 Git에 커밋되지 않습니다.
 - `docker-compose.yml`에는 어떠한 `ports:` 매핑도 없으며, `ufw` 등 호스트 방화벽 포트도 열지 않습니다.
-- `cloudflared`는 사설 브리지 네트워크(`comfy_net`) 내부의 `http://comfyui:8188`로만 연결하고, 외부로는 아웃바운드 `http2`(TCP 443) 터널을 생성합니다.
-- **임시 URL 및 인증 주의**: `trycloudflare.com` Quick Tunnel URL은 컨테이너 재시작 시마다 변경되며, **기본 인증이 없습니다**. URL을 공개 채널에 공유하지 말고 작업 종료 후 `docker compose down`으로 중지하세요.
+- 본인 도메인을 외부에 공개할 때는 **Cloudflare Access(Zero Trust 로그인)** 정책을 함께 설정해 두는 것을 강력히 권장합니다.
 
 ---
 
@@ -95,8 +101,6 @@ docker compose down
 ---
 
 ## 검증 (macOS 오프라인 환경 포함)
-
-실제 GB10 GPU 없이도 스크립트 구문, Compose 보안 불변식(외부 포트 0개), Dockerfile 감사, dry-run 매트릭스, 모킹된 Ubuntu E2E 시나리오(신규 Ubuntu / DGX OS / `docker.io`, `hf_token.txt` 비밀 보호, 외부 디렉터리 `tunnel_url.sh`)를 검증할 수 있습니다.
 
 ```bash
 ./scripts/verify.sh

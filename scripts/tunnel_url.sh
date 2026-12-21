@@ -12,11 +12,12 @@ usage() {
     cat <<'EOF'
 Usage: scripts/tunnel_url.sh [OPTIONS]
 
-Extract the latest temporary trycloudflare.com URL from cloudflared logs.
+Check Cloudflare Tunnel connection status (Named Tunnel) or extract the
+latest trycloudflare.com URL (Quick Tunnel) from cloudflared logs.
 
 Options:
-  --wait <seconds>   Maximum seconds to wait for tunnel URL (default: 60)
-  --once             Check logs once and exit immediately if not found
+  --wait <seconds>   Maximum seconds to wait for tunnel connection (default: 60)
+  --once             Check logs once and exit immediately if not connected
   -h, --help         Show this help message
 EOF
 }
@@ -51,28 +52,47 @@ done
 read -r -a compose_arr <<< "${COMPOSE_CMD}"
 compose_args=("${compose_arr[@]}" -f "${PROJECT_ROOT}/docker-compose.yml")
 
-extract_url() {
-    "${compose_args[@]}" logs --no-color cloudflared 2>&1 \
-        | grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' \
-        | tail -n 1 || true
+extract_status() {
+    local logs
+    logs="$("${compose_args[@]}" logs --no-color cloudflared 2>&1 || true)"
+
+    local conn_line
+    conn_line="$(printf '%s\n' "${logs}" | grep 'Registered tunnel connection' | tail -n 1 || true)"
+    if [ -n "${conn_line}" ]; then
+        local loc
+        loc="$(printf '%s\n' "${conn_line}" | grep -oE 'location=[a-zA-Z0-9-]+' | tail -n 1 || true)"
+        if [ -n "${loc}" ]; then
+            printf 'Connected (%s)\n' "${loc}"
+        else
+            printf 'Connected\n'
+        fi
+        return 0
+    fi
+
+    local quick_url
+    quick_url="$(printf '%s\n' "${logs}" | grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' | tail -n 1 || true)"
+    if [ -n "${quick_url}" ]; then
+        printf '%s\n' "${quick_url}"
+        return 0
+    fi
+
+    return 1
 }
 
 if [ "${ONCE}" -eq 1 ]; then
-    url="$(extract_url)"
-    if [ -n "${url}" ]; then
-        printf '%s\n' "${url}"
+    if status="$(extract_status)"; then
+        printf '%s\n' "${status}"
         exit 0
     fi
-    echo "[ERROR] No trycloudflare.com URL found in cloudflared logs." >&2
+    echo "[ERROR] Cloudflare tunnel is not connected yet." >&2
     exit 1
 fi
 
 elapsed=0
 interval=2
 while [ "${elapsed}" -le "${WAIT_SECONDS}" ]; do
-    url="$(extract_url)"
-    if [ -n "${url}" ]; then
-        printf '%s\n' "${url}"
+    if status="$(extract_status)"; then
+        printf '%s\n' "${status}"
         exit 0
     fi
     if [ "${elapsed}" -ge "${WAIT_SECONDS}" ]; then
@@ -82,7 +102,7 @@ while [ "${elapsed}" -le "${WAIT_SECONDS}" ]; do
     elapsed=$((elapsed + interval))
 done
 
-echo "[ERROR] Timed out after ${WAIT_SECONDS}s waiting for trycloudflare.com URL." >&2
+echo "[ERROR] Timed out after ${WAIT_SECONDS}s waiting for Cloudflare tunnel connection." >&2
 echo "[ERROR] Recent cloudflared logs:" >&2
 "${compose_args[@]}" logs --no-color --tail 40 cloudflared >&2 || true
 exit 1

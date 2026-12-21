@@ -47,11 +47,12 @@ done
 
 if [ -f "${PROJECT_ROOT}/.gitignore" ] \
     && grep -qx 'hf_token.txt' "${PROJECT_ROOT}/.gitignore" \
+    && grep -qx 'tunnel_token.txt' "${PROJECT_ROOT}/.gitignore" \
     && grep -qx '.env' "${PROJECT_ROOT}/.gitignore" \
     && grep -qx 'data/' "${PROJECT_ROOT}/.gitignore"; then
-    pass ".gitignore ignores hf_token.txt, .env, and data/"
+    pass ".gitignore ignores hf_token.txt, tunnel_token.txt, .env, and data/"
 else
-    fail ".gitignore missing required ignore entries (hf_token.txt, .env, data/)"
+    fail ".gitignore missing required ignore entries (hf_token.txt, tunnel_token.txt, .env, data/)"
 fi
 
 for s in "${SCRIPTS[@]}"; do
@@ -127,13 +128,17 @@ if command -v ruby >/dev/null 2>&1; then
         end
 
         cf = services["cloudflared"]
-        cf_cmd = cf["command"]
-        cf_cmd_str = cf_cmd.is_a?(Array) ? cf_cmd.join(" ") : cf_cmd.to_s
-        raise "cloudflared must target http://comfyui:8188" unless cf_cmd_str.include?("http://comfyui:8188")
+        cf_env = Array(cf["environment"])
+        raise "cloudflared missing TUNNEL_TOKEN referencing CLOUDFLARED_TUNNEL_TOKEN" unless cf_env.any? { |e| e.to_s.include?("TUNNEL_TOKEN=") && e.to_s.include?("CLOUDFLARED_TUNNEL_TOKEN") }
+        cf_cmd = Array(cf["command"]).map(&:to_s)
+        raise "cloudflared must include tunnel, --no-autoupdate, --protocol, run" unless %w[tunnel --no-autoupdate --protocol run].all? { |t| cf_cmd.include?(t) }
+        proto_idx = cf_cmd.index("--protocol")
+        run_idx = cf_cmd.index("run")
+        raise "cloudflared --protocol must appear before run" unless proto_idx && run_idx && proto_idx < run_idx
         cond = cf.dig("depends_on", "comfyui", "condition")
         raise "cloudflared must depend on comfyui condition: service_healthy (got #{cond.inspect})" unless cond == "service_healthy"
     ' "${compose_file}"; then
-        pass "docker-compose.yml structure, GPU config, no security_opt, zero-ports & tunnel checks (ruby YAML)"
+        pass "docker-compose.yml structure, GPU config, no security_opt, zero-ports & Named Tunnel checks (ruby YAML)"
     else
         fail "docker-compose.yml validation failed"
     fi
@@ -349,9 +354,9 @@ if [ "\${1:-}" = "compose" ] && [ "\${2:-}" = "version" ]; then
 fi
 if [ "\${1:-}" = "compose" ] && printf '%s' "\$*" | grep -q "logs"; then
     cat <<'LOGS'
-cloudflared-1 | 2026-12-21T02:00:00Z INF Requesting new quick Tunnel on trycloudflare.com...
-cloudflared-1 | 2026-12-21T02:00:02Z INF |  https://old-expired-url.trycloudflare.com  |
-cloudflared-1 | 2026-12-21T02:00:05Z INF |  https://mock-gb10-ubuntu.trycloudflare.com |
+comfyui-cloudflared | 2026-12-21T06:00:00Z INF Starting tunnel tunnelID=00000000-0000-0000-0000-000000000000
+comfyui-cloudflared | 2026-12-21T06:00:02Z INF Registered tunnel connection connIndex=0 connection=abc event=0 ip=198.51.100.1 location=nrt01 protocol=quic
+comfyui-cloudflared | 2026-12-21T06:00:04Z INF Registered tunnel connection connIndex=1 connection=def event=0 ip=198.51.100.2 location=icn01 protocol=quic
 LOGS
     exit 0
 fi
@@ -383,9 +388,10 @@ VERSION_CODENAME=noble
 UBUNTU_CODENAME=noble
 EOF
 
-# Test A: Fresh Ubuntu 24.04 aarch64 (no docker, no nvidia-ctk, needs sudo docker fallback)
+# Test A: Fresh Ubuntu 24.04 aarch64 (no docker, no nvidia-ctk, needs sudo docker fallback, token in .env)
 test_a_dir="${TMP_ROOT}/test_ubuntu_fresh"
 stage_project_copy "${test_a_dir}"
+printf 'CLOUDFLARED_TUNNEL_TOKEN=mock_env_tunnel_token_abc\n' > "${test_a_dir}/.env"
 mock_a_bin="${TMP_ROOT}/mock_a_bin"
 mock_a_log="${TMP_ROOT}/mock_a.log"
 create_mock_bin "${mock_a_bin}" "${mock_a_log}"
@@ -407,7 +413,7 @@ if [ "\${1:-}" = "compose" ] && [ "\${2:-}" = "version" ]; then
     exit 0
 fi
 if [ "\${1:-}" = "compose" ] && printf '%s' "\$*" | grep -q "logs"; then
-    echo "cloudflared | https://mock-gb10-ubuntu.trycloudflare.com |"
+    echo "comfyui-cloudflared | 2026-12-21T06:00:04Z INF Registered tunnel connection connIndex=0 location=icn01 protocol=quic"
     exit 0
 fi
 exit 0
@@ -424,7 +430,7 @@ exit 0
 EOF
 chmod +x "${mock_a_bin}/apt-get"
 
-if out_a="$(PATH="${mock_a_bin}:/usr/bin:/bin" OS_RELEASE_FILE="${TMP_ROOT}/os_ubuntu" ARCH_OVERRIDE="aarch64" "${test_a_dir}/setup.sh" --skip-model-download 2>&1)"; then
+if out_a="$(env -u CLOUDFLARED_TUNNEL_TOKEN PATH="${mock_a_bin}:/usr/bin:/bin" OS_RELEASE_FILE="${TMP_ROOT}/os_ubuntu" ARCH_OVERRIDE="aarch64" "${test_a_dir}/setup.sh" --skip-model-download 2>&1)"; then
     if grep -q 'apt-get DEBIAN_FRONTEND=noninteractive install -y curl git ca-certificates gnupg python3' "${mock_a_log}" \
         && grep -q 'download.docker.com/linux/ubuntu/gpg' "${mock_a_log}" \
         && grep -q 'apt-get DEBIAN_FRONTEND=noninteractive install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin' "${mock_a_log}" \
@@ -435,8 +441,8 @@ if out_a="$(PATH="${mock_a_bin}:/usr/bin:/bin" OS_RELEASE_FILE="${TMP_ROOT}/os_u
         && grep -q 'sudo docker compose -f .*docker-compose.yml up -d' "${mock_a_log}" \
         && ! grep -q '/tmp/nvidia-container-toolkit.gpgkey' "${mock_a_log}" \
         && ! grep -q 'label=disable' "${mock_a_log}" \
-        && printf '%s' "${out_a}" | grep -q 'https://mock-gb10-ubuntu.trycloudflare.com'; then
-        pass "Test A: Fresh Ubuntu 24.04 aarch64 (CE install + gpg pipe + sudo docker fallback)"
+        && printf '%s' "${out_a}" | grep -q 'Connected (location=icn01)'; then
+        pass "Test A: Fresh Ubuntu 24.04 aarch64 (CE install + gpg pipe + sudo docker fallback + Named Tunnel)"
     else
         fail "Test A: Fresh Ubuntu 24.04 missing expected actions"
         cat "${mock_a_log}" >&2
@@ -446,9 +452,10 @@ else
     printf '%s\n' "${out_a}" >&2
 fi
 
-# Test B: Pre-installed DGX OS Ubuntu 24.04 aarch64 (skips install, no sudo docker)
+# Test B: Pre-installed DGX OS Ubuntu 24.04 aarch64 (skips install, no sudo docker, token in .env)
 test_b_dir="${TMP_ROOT}/test_dgx_os"
 stage_project_copy "${test_b_dir}"
+printf 'CLOUDFLARED_TUNNEL_TOKEN=mock_dgx_tunnel_token_xyz\n' > "${test_b_dir}/.env"
 mock_b_bin="${TMP_ROOT}/mock_b_bin"
 mock_b_log="${TMP_ROOT}/mock_b.log"
 create_mock_bin "${mock_b_bin}" "${mock_b_log}"
@@ -461,13 +468,13 @@ VERSION_CODENAME=noble
 UBUNTU_CODENAME=noble
 EOF
 
-if out_b="$(PATH="${mock_b_bin}:/usr/bin:/bin" OS_RELEASE_FILE="${TMP_ROOT}/os_dgx" ARCH_OVERRIDE="aarch64" "${test_b_dir}/setup.sh" --skip-model-download 2>&1)"; then
+if out_b="$(env -u CLOUDFLARED_TUNNEL_TOKEN PATH="${mock_b_bin}:/usr/bin:/bin" OS_RELEASE_FILE="${TMP_ROOT}/os_dgx" ARCH_OVERRIDE="aarch64" "${test_b_dir}/setup.sh" --skip-model-download 2>&1)"; then
     if ! grep -q 'install -y docker-ce' "${mock_b_log}" \
         && ! grep -q 'install -y nvidia-container-toolkit' "${mock_b_log}" \
         && ! grep -q 'sudo docker compose' "${mock_b_log}" \
         && grep -q '^docker compose -f .*docker-compose.yml up -d' "${mock_b_log}" \
-        && printf '%s' "${out_b}" | grep -q 'https://mock-gb10-ubuntu.trycloudflare.com'; then
-        pass "Test B: Pre-installed DGX OS Ubuntu 24.04 (skips install, no sudo docker)"
+        && printf '%s' "${out_b}" | grep -q 'Connected (location=icn01)'; then
+        pass "Test B: Pre-installed DGX OS Ubuntu 24.04 (skips install, no sudo docker, Named Tunnel)"
     else
         fail "Test B: Pre-installed DGX OS unexpected behavior"
         cat "${mock_b_log}" >&2
@@ -477,9 +484,11 @@ else
     printf '%s\n' "${out_b}" >&2
 fi
 
-# Test C: Ubuntu with docker.io pre-installed, missing docker compose plugin
+# Test C: Ubuntu with docker.io pre-installed, missing docker compose + tunnel_token.txt fallback (never prints secret)
 test_c_dir="${TMP_ROOT}/test_docker_io"
 stage_project_copy "${test_c_dir}"
+FAKE_TUNNEL_SECRET="mock_tunnel_secret_never_print_54321"
+printf '  %s  \n' "${FAKE_TUNNEL_SECRET}" > "${test_c_dir}/tunnel_token.txt"
 mock_c_bin="${TMP_ROOT}/mock_c_bin"
 mock_c_log="${TMP_ROOT}/mock_c.log"
 create_mock_bin "${mock_c_bin}" "${mock_c_log}"
@@ -497,7 +506,7 @@ if [ "\${1:-}" = "compose" ] && [ "\${2:-}" = "version" ]; then
     exit 1
 fi
 if [ "\${1:-}" = "compose" ] && printf '%s' "\$*" | grep -q "logs"; then
-    echo "cloudflared | https://mock-docker-io.trycloudflare.com |"
+    echo "comfyui-cloudflared | 2026-12-21T06:00:04Z INF Registered tunnel connection connIndex=0 location=icn01 protocol=http2"
     exit 0
 fi
 exit 0
@@ -512,16 +521,19 @@ exit 0
 EOF
 chmod +x "${mock_c_bin}/docker" "${mock_c_bin}/apt-get"
 
-if PATH="${mock_c_bin}:/usr/bin:/bin" OS_RELEASE_FILE="${TMP_ROOT}/os_ubuntu" ARCH_OVERRIDE="aarch64" "${test_c_dir}/setup.sh" --skip-model-download >/dev/null 2>&1; then
+if out_c="$(env -u CLOUDFLARED_TUNNEL_TOKEN PATH="${mock_c_bin}:/usr/bin:/bin" OS_RELEASE_FILE="${TMP_ROOT}/os_ubuntu" ARCH_OVERRIDE="aarch64" "${test_c_dir}/setup.sh" --skip-model-download 2>&1)"; then
     if grep -q 'install -y docker-compose-v2' "${mock_c_log}" \
-        && ! grep -q 'install -y docker-ce' "${mock_c_log}"; then
-        pass "Test C: Ubuntu docker.io without Compose installs docker-compose-v2 only"
+        && ! grep -q 'install -y docker-ce' "${mock_c_log}" \
+        && printf '%s' "${out_c}" | grep -q 'Using Cloudflare tunnel token from tunnel_token.txt' \
+        && ! printf '%s' "${out_c}" | grep -q "${FAKE_TUNNEL_SECRET}"; then
+        pass "Test C: Ubuntu docker.io + tunnel_token.txt fallback (never prints secret)"
     else
-        fail "Test C: Ubuntu docker.io unexpected apt-get commands"
+        fail "Test C: Ubuntu docker.io unexpected behavior or token leaked"
         cat "${mock_c_log}" >&2
     fi
 else
     fail "Test C: Ubuntu docker.io setup.sh failed"
+    printf '%s\n' "${out_c}" >&2
 fi
 
 # Test D: download_models.sh reads hf_token.txt safely without printing secret
@@ -571,11 +583,11 @@ mock_e_bin="${TMP_ROOT}/mock_e_bin"
 mock_e_log="${TMP_ROOT}/mock_e.log"
 create_mock_bin "${mock_e_bin}" "${mock_e_log}"
 if parsed_url="$(cd /tmp && PATH="${mock_e_bin}:/usr/bin:/bin" "${PROJECT_ROOT}/scripts/tunnel_url.sh" --once 2>&1)"; then
-    if [ "${parsed_url}" = "https://mock-gb10-ubuntu.trycloudflare.com" ] \
+    if [ "${parsed_url}" = "Connected (location=icn01)" ] \
         && grep -q -- "-f ${PROJECT_ROOT}/docker-compose.yml logs" "${mock_e_log}"; then
-        pass "Test E: tunnel_url.sh works from /tmp with -f compose path and extracts latest URL"
+        pass "Test E: tunnel_url.sh works from /tmp with -f compose path and detects Named Tunnel location"
     else
-        fail "Test E: tunnel_url.sh returned unexpected URL or missing -f flag: ${parsed_url}"
+        fail "Test E: tunnel_url.sh returned unexpected status or missing -f flag: ${parsed_url}"
         cat "${mock_e_log}" >&2
     fi
 else

@@ -1,6 +1,7 @@
 # Secrets & local runtime config
 .env
 hf_token.txt
+tunnel_token.txt
 
 # Downloaded models, outputs, custom nodes & partial downloads
 data/

@@ -35,15 +35,16 @@ services:
 
   cloudflared:
     image: cloudflare/cloudflared:latest
-    container_name: comfyui-trycloudflare
+    container_name: comfyui-cloudflared
     restart: unless-stopped
+    environment:
+      - TUNNEL_TOKEN=${CLOUDFLARED_TUNNEL_TOKEN:?Set CLOUDFLARED_TUNNEL_TOKEN in .env}
     command:
       - tunnel
       - --no-autoupdate
       - --protocol
-      - ${CLOUDFLARED_PROTOCOL:-http2}
-      - --url
-      - http://comfyui:8188
+      - ${CLOUDFLARED_PROTOCOL:-auto}
+      - run
     depends_on:
       comfyui:
         condition: service_healthy

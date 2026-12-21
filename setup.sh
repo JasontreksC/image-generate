@@ -19,8 +19,8 @@ usage() {
     cat <<'EOF'
 Usage: ./setup.sh [OPTIONS]
 
-Set up ComfyUI + MiniMax-H3-Image with Docker Compose and a temporary
-trycloudflare.com tunnel (zero external host ports opened).
+Set up ComfyUI + MiniMax-H3-Image with Docker Compose and a Cloudflare
+Named Tunnel (CLOUDFLARED_TUNNEL_TOKEN, zero external host ports opened).
 
 Target hardware: NVIDIA GB10 Dell Pro (ARM64 / Blackwell sm_121 / 128GB unified memory)
 Target OS      : Ubuntu 24.04 / NVIDIA DGX OS (Debian derivatives supported)
@@ -308,7 +308,7 @@ install_ubuntu() {
 
     run_root nvidia-ctk runtime configure --runtime=docker
     run_root systemctl restart docker
-    echo "[info] Firewall (ufw) untouched: ZERO external host ports are opened (outbound trycloudflare tunnel only)."
+    echo "[info] Firewall (ufw) untouched: ZERO external host ports are opened (outbound Cloudflare Tunnel only)."
 }
 
 if [ "${SKIP_HOST_INSTALL}" -eq 1 ]; then
@@ -409,6 +409,47 @@ fi
 # ---------------------------------------------------------------------------
 log_step "6/7 Build & launch Docker Compose stack"
 
+# Resolve CLOUDFLARED_TUNNEL_TOKEN from env, .env, or tunnel_token.txt (never print secret)
+resolve_tunnel_token() {
+    if [ -n "${CLOUDFLARED_TUNNEL_TOKEN:-}" ]; then
+        return 0
+    fi
+    if [ -f "${PROJECT_ROOT}/.env" ]; then
+        local env_tok
+        env_tok="$(grep -E '^CLOUDFLARED_TUNNEL_TOKEN=' "${PROJECT_ROOT}/.env" | tail -n 1 || true)"
+        if [ -n "${env_tok}" ]; then
+            env_tok="${env_tok#*=}"
+            env_tok="${env_tok#\"}"
+            env_tok="${env_tok%\"}"
+            env_tok="${env_tok#\'}"
+            env_tok="${env_tok%\'}"
+            env_tok="$(printf '%s' "${env_tok}" | tr -d '\r\n[:space:]')"
+            if [ -n "${env_tok}" ]; then
+                export CLOUDFLARED_TUNNEL_TOKEN="${env_tok}"
+                return 0
+            fi
+        fi
+    fi
+    if [ -s "${PROJECT_ROOT}/tunnel_token.txt" ]; then
+        local file_tok
+        file_tok="$(tr -d '\r\n[:space:]' < "${PROJECT_ROOT}/tunnel_token.txt")"
+        if [ -n "${file_tok}" ]; then
+            export CLOUDFLARED_TUNNEL_TOKEN="${file_tok}"
+            echo "[info] Using Cloudflare tunnel token from tunnel_token.txt"
+            return 0
+        fi
+    fi
+    return 1
+}
+
+if [ "${DRY_RUN}" -eq 0 ]; then
+    if ! resolve_tunnel_token; then
+        echo "[ERROR] CLOUDFLARED_TUNNEL_TOKEN is not set." >&2
+        echo "        Set CLOUDFLARED_TUNNEL_TOKEN in .env or place the token in tunnel_token.txt." >&2
+        exit 1
+    fi
+fi
+
 if [ "${SKIP_BUILD}" -eq 1 ]; then
     echo "[skip] --skip-build specified."
 else
@@ -418,9 +459,9 @@ fi
 run_docker compose -f "${PROJECT_ROOT}/docker-compose.yml" up -d
 
 # ---------------------------------------------------------------------------
-# 7. Wait for Health & Print trycloudflare.com URL
+# 7. Wait for Health & Verify Cloudflare Tunnel Connection
 # ---------------------------------------------------------------------------
-log_step "7/7 Waiting for ComfyUI health & trycloudflare.com tunnel URL"
+log_step "7/7 Waiting for ComfyUI health & Cloudflare Tunnel connection"
 
 if [ "${DRY_RUN}" -eq 1 ]; then
     echo "[dry-run] ${PROJECT_ROOT}/scripts/tunnel_url.sh --wait 90"
@@ -434,24 +475,25 @@ if [ "${USE_SUDO_DOCKER}" -eq 1 ]; then
     COMPOSE_CMD_FOR_TUNNEL="sudo docker compose"
 fi
 
-TUNNEL_URL="$(COMPOSE_CMD="${COMPOSE_CMD_FOR_TUNNEL}" "${PROJECT_ROOT}/scripts/tunnel_url.sh" --wait 90)"
+TUNNEL_STATUS="$(COMPOSE_CMD="${COMPOSE_CMD_FOR_TUNNEL}" "${PROJECT_ROOT}/scripts/tunnel_url.sh" --wait 90)"
 
 cat <<EOF
 
 ====================================================================
   ComfyUI + MiniMax-H3-Image is running!
 --------------------------------------------------------------------
-  Public URL (temporary, no external host ports opened):
-    ${TUNNEL_URL}
+  Cloudflare Tunnel status (zero external host ports opened):
+    ${TUNNEL_STATUS}
 
-  Security & persistence notes:
-    - The trycloudflare.com URL is temporary (changes on restart)
-      and has NO authentication by default. Do not share widely.
+  Access & configuration notes:
+    - Access ComfyUI using your Cloudflare custom domain.
+    - Ensure the Cloudflare Zero Trust Public Hostname points to:
+        Service: HTTP  /  comfyui:8188
     - All models/outputs persist under ./data/
     - Ubuntu firewall (ufw) was left untouched; zero ports opened.
 
   Useful commands:
-    Check tunnel URL : ./scripts/tunnel_url.sh --once
+    Check tunnel     : ./scripts/tunnel_url.sh --once
     View logs        : ${COMPOSE_CMD_FOR_TUNNEL} logs -f
     Stop stack       : ${COMPOSE_CMD_FOR_TUNNEL} down
     Re-run downloads : ./scripts/download_models.sh --precision ${PRECISION}

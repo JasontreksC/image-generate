@@ -240,6 +240,7 @@ check_download_mode() {
 
     if printf '%s' "${out}" | grep -q "${expect_dit}" \
         && printf '%s' "${out}" | grep -q "${expect_te}" \
+        && printf '%s' "${out}" | grep -q "qwen3.5_9b_w4a8_gptq.safetensors" \
         && printf '%s' "${out}" | grep -q "minimax_h3_image_vae_fp16.safetensors" \
         && { [ -z "${expect_pe}" ] || printf '%s' "${out}" | grep -q "${expect_pe}"; }; then
         pass "download_models.sh --precision ${mode}${extra_flag:+ ${extra_flag}}"

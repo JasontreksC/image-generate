@@ -48,7 +48,7 @@ chmod +x setup.sh docker/entrypoint.sh scripts/*.sh
 | `nvfp4` | `minimax_h3_image_pruned_nvfp4.safetensors` | `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` | Blackwell 네이티브 FP4 |
 | `w4a8` | `minimax_h3_image_pruned_w4a8.safetensors` | `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` | 최소 용량/메모리 |
 
-공통 VAE(`minimax_h3_image_vae_fp16.safetensors`)와 공식 워크플로우 템플릿(`t2i`, `edit`, `character_swap`)은 함께 다운로드됩니다.
+공통 VAE(`minimax_h3_image_vae_fp16.safetensors`), 공식 템플릿 `clip_name_1`용 `qwen3.5_9b_w4a8_gptq.safetensors`(~7.3 GB), 그리고 공식 워크플로우 템플릿(`t2i`, `edit`, `character_swap`)은 함께 다운로드됩니다.
 
 ---
 

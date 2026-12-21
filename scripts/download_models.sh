@@ -25,6 +25,7 @@ fi
 PRECISION="${MINIMAX_PRECISION:-int8}"
 WITH_PE="${DOWNLOAD_PROMPT_ENHANCER:-0}"
 HF_REPO="${HF_REPO:-Comfy-Org/MiniMax-H3-Image}"
+QWEN35_HF_REPO="${QWEN35_HF_REPO:-Comfy-Org/Qwen3.5}"
 HF_TOKEN="${HF_TOKEN:-}"
 if [ -z "${HF_TOKEN}" ] && [ -s "${PROJECT_ROOT}/hf_token.txt" ]; then
     HF_TOKEN="$(tr -d '\r\n[:space:]' < "${PROJECT_ROOT}/hf_token.txt")"
@@ -116,6 +117,7 @@ case "${PRECISION}" in
 esac
 
 VAE_FILE="minimax_h3_image_vae_fp16.safetensors"
+AUX_CLIP_FILE="qwen3.5_9b_w4a8_gptq.safetensors"
 PE_FILE="qwen3.8_27b_minimax_h3_image_pe_w4a8_gptq.safetensors"
 
 if [ "${DRY_RUN}" -eq 0 ]; then
@@ -127,82 +129,132 @@ if [ "${DRY_RUN}" -eq 0 ]; then
         "${DATA_DIR}/user/default/workflows"
 fi
 
-HF_TREE_CACHE=""
+HF_TREE_CACHE_DIR=""
 if [ "${DRY_RUN}" -eq 0 ]; then
-    tmp_tree="$(mktemp)"
-    curl_auth_args=()
+    HF_TREE_CACHE_DIR="$(mktemp -d)"
+    trap 'rm -rf "${HF_TREE_CACHE_DIR}"' EXIT
+fi
+
+tree_cache_file() {
+    local repo="$1"
+    local safe
+    safe="$(printf '%s' "${repo}" | tr '/:' '__')"
+    printf '%s/%s.json' "${HF_TREE_CACHE_DIR}" "${safe}"
+}
+
+ensure_hf_tree_cache() {
+    local repo="$1"
+    if [ -z "${HF_TREE_CACHE_DIR}" ]; then
+        return 1
+    fi
+    local cache_file
+    cache_file="$(tree_cache_file "${repo}")"
+    local fail_marker="${cache_file}.failed"
+    if [ -s "${cache_file}" ]; then
+        return 0
+    fi
+    if [ -f "${fail_marker}" ]; then
+        return 1
+    fi
+    local curl_auth_args=()
     if [ -n "${HF_TOKEN}" ]; then
         curl_auth_args=(-H "Authorization: Bearer ${HF_TOKEN}")
     fi
     if curl -fsSL --retry 3 --retry-delay 3 ${curl_auth_args[@]+"${curl_auth_args[@]}"} \
-        "https://huggingface.co/api/models/${HF_REPO}/tree/main?recursive=true" \
-        -o "${tmp_tree}" 2>/dev/null; then
-        HF_TREE_CACHE="${tmp_tree}"
-        trap 'rm -f "${HF_TREE_CACHE}"' EXIT
-    else
-        rm -f "${tmp_tree}"
-        echo "[WARN] Could not query Hugging Face tree API for ${HF_REPO}; using default paths."
-    fi
-fi
-
-resolve_hf_path() {
-    local subdir="$1"
-    local filename="$2"
-    local fallback="${subdir}/${filename}"
-
-    if [ -z "${HF_TREE_CACHE}" ] || [ ! -s "${HF_TREE_CACHE}" ]; then
-        printf '%s' "${fallback}"
+        "https://huggingface.co/api/models/${repo}/tree/main?recursive=true" \
+        -o "${cache_file}" 2>/dev/null && [ -s "${cache_file}" ]; then
         return 0
     fi
+    rm -f "${cache_file}"
+    touch "${fail_marker}"
+    echo "[WARN] Could not query Hugging Face tree API for ${repo}; using default paths."
+    return 1
+}
 
-    local resolved=""
+# Echoes resolved path.
+# Returns: 0 = found in repo tree, 1 = repo tree valid but file absent, 2 = tree unavailable (use fallback)
+find_hf_path() {
+    local repo="$1"
+    local subdir="$2"
+    local filename="$3"
+    local fallback="${subdir}/${filename}"
+
+    if ! ensure_hf_tree_cache "${repo}"; then
+        printf '%s' "${fallback}"
+        return 2
+    fi
+
+    local cache_file
+    cache_file="$(tree_cache_file "${repo}")"
+    local status_out=""
     if command -v python3 >/dev/null 2>&1; then
-        resolved="$(python3 - "${HF_TREE_CACHE}" "${fallback}" "${filename}" <<'PY'
+        status_out="$(python3 - "${cache_file}" "${fallback}" "${filename}" <<'PY'
 import json, sys
 tree_file, preferred, basename = sys.argv[1], sys.argv[2], sys.argv[3]
 try:
     with open(tree_file, "r", encoding="utf-8") as f:
         items = json.load(f)
+    if not isinstance(items, list):
+        raise ValueError("not a list")
 except Exception:
+    print("UNAVAIL")
     sys.exit(0)
 paths = [it.get("path", "") for it in items if isinstance(it, dict) and it.get("type") == "file"]
 if preferred in paths:
-    print(preferred)
+    print("FOUND:" + preferred)
 else:
     for p in paths:
         if p == basename or p.endswith("/" + basename):
-            print(p)
-            break
+            print("FOUND:" + p)
+            sys.exit(0)
+    print("MISSING")
 PY
 )"
     elif command -v jq >/dev/null 2>&1; then
-        resolved="$(jq -r --arg pref "${fallback}" --arg base "${filename}" '
-            [ .[] | select(.type=="file") | .path ] as $paths |
-            if ($paths | index($pref)) != null then $pref
-            else ($paths | map(select(. == $base or endswith("/" + $base))) | first // "")
+        status_out="$(jq -r --arg pref "${fallback}" --arg base "${filename}" '
+            if type != "array" then "UNAVAIL"
+            else
+                [ .[] | select(.type=="file") | .path ] as $paths |
+                if ($paths | index($pref)) != null then "FOUND:" + $pref
+                else
+                    (($paths | map(select(. == $base or endswith("/" + $base))) | first) // "") as $m |
+                    if $m != "" then "FOUND:" + $m else "MISSING" end
+                end
             end
-        ' "${HF_TREE_CACHE}" 2>/dev/null || true)"
+        ' "${cache_file}" 2>/dev/null || echo "UNAVAIL")"
+    else
+        status_out="UNAVAIL"
     fi
 
-    if [ -n "${resolved}" ]; then
-        printf '%s' "${resolved}"
-    else
-        printf '%s' "${fallback}"
-    fi
+    case "${status_out}" in
+        FOUND:*)
+            printf '%s' "${status_out#FOUND:}"
+            return 0
+            ;;
+        MISSING)
+            return 1
+            ;;
+        *)
+            printf '%s' "${fallback}"
+            return 2
+            ;;
+    esac
 }
 
 download_hf_file() {
     local subdir="$1"
     local filename="$2"
-    local remote_path
-    remote_path="$(resolve_hf_path "${subdir}" "${filename}")"
-    local url="https://huggingface.co/${HF_REPO}/resolve/main/${remote_path}"
+    local primary_repo="${3:-${HF_REPO}}"
+    local fallback_repo="${4:-}"
     local dest="${DATA_DIR}/models/${subdir}/${filename}"
     local part="${dest}.part"
 
     if [ "${DRY_RUN}" -eq 1 ]; then
         echo "[dry-run] MODEL ${subdir}/${filename}"
-        echo "          URL : ${url}"
+        echo "          URL : https://huggingface.co/${primary_repo}/resolve/main/${subdir}/${filename}"
+        if [ -n "${fallback_repo}" ]; then
+            echo "          ALT : https://huggingface.co/${fallback_repo}/resolve/main/${subdir}/${filename}"
+        fi
         echo "          DEST: ${dest}"
         return 0
     fi
@@ -212,14 +264,54 @@ download_hf_file() {
         return 0
     fi
 
-    echo "[download] ${filename} -> ${dest}"
-    curl_args=(-fL --retry 5 --retry-delay 5 -C - -o "${part}")
+    local repos=("${primary_repo}")
+    if [ -n "${fallback_repo}" ] && [ "${fallback_repo}" != "${primary_repo}" ]; then
+        repos+=("${fallback_repo}")
+    fi
+
+    local candidate_urls=()
+    local repo
+    local remote_path
+    local rc
+    for repo in "${repos[@]}"; do
+        rc=0
+        remote_path="$(find_hf_path "${repo}" "${subdir}" "${filename}")" || rc=$?
+        if [ "${rc}" -eq 0 ] || [ "${rc}" -eq 2 ]; then
+            candidate_urls+=("https://huggingface.co/${repo}/resolve/main/${remote_path}")
+        fi
+    done
+
+    # If tree API returned empty/missing for all repos, still try default paths in order
+    if [ "${#candidate_urls[@]}" -eq 0 ]; then
+        for repo in "${repos[@]}"; do
+            candidate_urls+=("https://huggingface.co/${repo}/resolve/main/${subdir}/${filename}")
+        done
+    fi
+
+    local curl_args=(-fL --retry 5 --retry-delay 5 -C - -o "${part}")
     if [ -n "${HF_TOKEN}" ]; then
         curl_args+=(-H "Authorization: Bearer ${HF_TOKEN}")
     fi
 
+    local total="${#candidate_urls[@]}"
+    local idx=0
+    local url
     local http_code=""
-    if ! http_code="$(curl -w '%{http_code}' "${curl_args[@]}" "${url}")"; then
+    for url in "${candidate_urls[@]}"; do
+        idx=$((idx + 1))
+        echo "[download] ${filename} -> ${dest}"
+        echo "           source: ${url}"
+        http_code=""
+        if http_code="$(curl -w '%{http_code}' "${curl_args[@]}" "${url}")"; then
+            mv -f "${part}" "${dest}"
+            echo "[done] ${dest}"
+            return 0
+        fi
+        if [ "${http_code}" = "404" ] && [ "${idx}" -lt "${total}" ]; then
+            echo "[WARN] Not found (HTTP 404) at ${url}; trying fallback repository..."
+            rm -f "${part}"
+            continue
+        fi
         if [ "${http_code}" = "401" ] || [ "${http_code}" = "403" ]; then
             echo "[ERROR] Access denied (HTTP ${http_code}) downloading ${url}." >&2
             echo "        Please accept the MiniMax-H3-Image Community License on Hugging Face and set HF_TOKEN in .env." >&2
@@ -228,10 +320,8 @@ download_hf_file() {
             echo "        Partial file kept at ${part} so re-running will resume." >&2
         fi
         exit 1
-    fi
-
-    mv -f "${part}" "${dest}"
-    echo "[done] ${dest}"
+    done
+    exit 1
 }
 
 download_workflow_template() {
@@ -265,12 +355,13 @@ echo "[info] Precision preset          : ${PRECISION}"
 echo "[info] Download prompt enhancer  : ${WITH_PE}"
 echo "[info] Target data directory     : ${DATA_DIR}"
 
-download_hf_file "diffusion_models" "${DIFFUSION_FILE}"
-download_hf_file "text_encoders" "${TEXT_ENCODER_FILE}"
-download_hf_file "vae" "${VAE_FILE}"
+download_hf_file "diffusion_models" "${DIFFUSION_FILE}" "${HF_REPO}"
+download_hf_file "text_encoders" "${TEXT_ENCODER_FILE}" "${HF_REPO}"
+download_hf_file "text_encoders" "${AUX_CLIP_FILE}" "${HF_REPO}" "${QWEN35_HF_REPO}"
+download_hf_file "vae" "${VAE_FILE}" "${HF_REPO}"
 
 if [ "${WITH_PE}" = "1" ]; then
-    download_hf_file "text_encoders" "${PE_FILE}"
+    download_hf_file "text_encoders" "${PE_FILE}" "${HF_REPO}"
 fi
 
 download_workflow_template "image_minimax_h3_image_t2i.json"

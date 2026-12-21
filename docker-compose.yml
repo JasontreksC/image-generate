@@ -11,8 +11,6 @@ services:
     container_name: comfyui-minimax-h3
     restart: unless-stopped
     shm_size: "16gb"
-    security_opt:
-      - label=disable
     environment:
       - NVIDIA_VISIBLE_DEVICES=all
       - NVIDIA_DRIVER_CAPABILITIES=compute,utility
@@ -39,8 +37,6 @@ services:
     image: cloudflare/cloudflared:latest
     container_name: comfyui-trycloudflare
     restart: unless-stopped
-    security_opt:
-      - label=disable
     command:
       - tunnel
       - --no-autoupdate

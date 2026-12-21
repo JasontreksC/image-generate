@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+PROJECT_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+
 WAIT_SECONDS=60
 ONCE=0
 COMPOSE_CMD="${COMPOSE_CMD:-docker compose}"
@@ -46,9 +49,10 @@ while [ $# -gt 0 ]; do
 done
 
 read -r -a compose_arr <<< "${COMPOSE_CMD}"
+compose_args=("${compose_arr[@]}" -f "${PROJECT_ROOT}/docker-compose.yml")
 
 extract_url() {
-    "${compose_arr[@]}" logs --no-color cloudflared 2>&1 \
+    "${compose_args[@]}" logs --no-color cloudflared 2>&1 \
         | grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' \
         | tail -n 1 || true
 }
@@ -80,5 +84,5 @@ done
 
 echo "[ERROR] Timed out after ${WAIT_SECONDS}s waiting for trycloudflare.com URL." >&2
 echo "[ERROR] Recent cloudflared logs:" >&2
-"${compose_arr[@]}" logs --no-color --tail 40 cloudflared >&2 || true
+"${compose_args[@]}" logs --no-color --tail 40 cloudflared >&2 || true
 exit 1

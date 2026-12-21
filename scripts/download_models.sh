@@ -26,6 +26,12 @@ PRECISION="${MINIMAX_PRECISION:-int8}"
 WITH_PE="${DOWNLOAD_PROMPT_ENHANCER:-0}"
 HF_REPO="${HF_REPO:-Comfy-Org/MiniMax-H3-Image}"
 HF_TOKEN="${HF_TOKEN:-}"
+if [ -z "${HF_TOKEN}" ] && [ -s "${PROJECT_ROOT}/hf_token.txt" ]; then
+    HF_TOKEN="$(tr -d '\r\n[:space:]' < "${PROJECT_ROOT}/hf_token.txt")"
+    if [ -n "${HF_TOKEN}" ]; then
+        echo "[info] Using Hugging Face token from hf_token.txt"
+    fi
+fi
 DATA_DIR="${PROJECT_ROOT}/data"
 DRY_RUN=0
 

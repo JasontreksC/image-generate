@@ -13,6 +13,7 @@ SKIP_HOST_INSTALL=0
 SKIP_MODEL_DOWNLOAD=0
 SKIP_BUILD=0
 DRY_RUN=0
+USE_SUDO_DOCKER=0
 
 usage() {
     cat <<'EOF'
@@ -22,13 +23,12 @@ Set up ComfyUI + MiniMax-H3-Image with Docker Compose and a temporary
 trycloudflare.com tunnel (zero external host ports opened).
 
 Target hardware: NVIDIA GB10 Dell Pro (ARM64 / Blackwell sm_121 / 128GB unified memory)
-Supported OS   : Red Hat family (RHEL, Rocky, AlmaLinux, CentOS Stream, Fedora)
-                 and Ubuntu/Debian (NVIDIA DGX OS)
+Target OS      : Ubuntu 24.04 / NVIDIA DGX OS (Debian derivatives supported)
 
 Options:
   --precision <mode>       Model precision: int8 | bf16 | nvfp4 | w4a8 (default: int8)
   --with-prompt-enhancer   Also download Qwen3.8 27B Prompt Enhancer model
-  --skip-host-install      Skip Docker CE / NVIDIA Container Toolkit installation
+  --skip-host-install      Skip Docker / NVIDIA Container Toolkit installation
   --skip-model-download    Skip MiniMax-H3-Image weight & workflow downloads
   --skip-build             Skip 'docker compose build'
   --dry-run                Print actions without modifying the host or starting containers
@@ -118,6 +118,33 @@ run_cmd() {
     "$@"
 }
 
+detect_docker_cmd() {
+    USE_SUDO_DOCKER=0
+    if [ "${DRY_RUN}" -eq 1 ] || [ "$(id -u)" -eq 0 ]; then
+        return 0
+    fi
+    if ! docker info >/dev/null 2>&1; then
+        echo "[info] Current shell cannot access the Docker socket yet (group change pending); using 'sudo docker' for this run."
+        USE_SUDO_DOCKER=1
+    fi
+}
+
+run_docker() {
+    if [ "${DRY_RUN}" -eq 1 ]; then
+        printf '[dry-run] docker %s\n' "$*"
+        return 0
+    fi
+    if [ "${USE_SUDO_DOCKER}" -eq 1 ]; then
+        run_root docker "$@"
+    else
+        docker "$@"
+    fi
+}
+
+apt_get() {
+    run_root env DEBIAN_FRONTEND=noninteractive apt-get "$@"
+}
+
 read_os_field() {
     local key="$1"
     if [ ! -f "${OS_RELEASE_FILE}" ]; then
@@ -150,15 +177,6 @@ detect_ram_gb() {
 
 detect_free_disk_gb() {
     df -Pk "${PROJECT_ROOT}" 2>/dev/null | awk 'NR==2 { printf "%d", $4 / 1024 / 1024 }' || echo "0"
-}
-
-is_podman_docker_shim() {
-    if command -v docker >/dev/null 2>&1; then
-        if docker --version 2>&1 | grep -qi 'podman'; then
-            return 0
-        fi
-    fi
-    return 1
 }
 
 # ---------------------------------------------------------------------------
@@ -199,191 +217,121 @@ else
     echo "[WARN] 'nvidia-smi' not found. Make sure NVIDIA drivers are installed on this GB10 host."
 fi
 
-# Classify OS family
-OS_FAMILY="unknown"
+IS_UBUNTU_DEBIAN=0
 os_tokens=" ${OS_ID} ${OS_ID_LIKE} "
 case "${os_tokens}" in
-    *" rhel "*|*" fedora "*|*" centos "*|*" rocky "*|*" almalinux "*|*" ol "*)
-        OS_FAMILY="redhat"
-        ;;
     *" ubuntu "*|*" debian "*)
-        OS_FAMILY="debian"
+        IS_UBUNTU_DEBIAN=1
         ;;
 esac
-echo "OS Family : ${OS_FAMILY}"
+
+if [ "${IS_UBUNTU_DEBIAN}" -eq 1 ]; then
+    echo "OS Family : ubuntu/debian"
+else
+    echo "OS Family : non-ubuntu (${OS_ID:-unknown})"
+    echo "[WARN] This script targets Ubuntu (24.04 / NVIDIA DGX OS). Host package install will be skipped on non-Ubuntu/Debian systems."
+fi
 
 # ---------------------------------------------------------------------------
-# 2. Host Package Setup (Docker CE + NVIDIA Container Toolkit)
+# 2. Host Package Setup (Docker + NVIDIA Container Toolkit on Ubuntu/Debian)
 # ---------------------------------------------------------------------------
-log_step "2/7 Host package setup (Docker CE & NVIDIA Container Toolkit)"
+log_step "2/7 Host package setup (Docker & NVIDIA Container Toolkit)"
 
-install_redhat() {
-    local pkg_mgr="dnf"
-    if ! command -v dnf >/dev/null 2>&1; then
-        pkg_mgr="yum"
-    fi
+install_ubuntu() {
+    echo "[info] Using package manager: apt-get (DEBIAN_FRONTEND=noninteractive)"
+    apt_get update
+    apt_get install -y curl git ca-certificates gnupg python3
 
-    echo "[info] Using package manager: ${pkg_mgr}"
-    run_root "${pkg_mgr}" install -y curl git ca-certificates python3
-
-    local need_docker=0
-    if ! command -v docker >/dev/null 2>&1 || is_podman_docker_shim; then
-        need_docker=1
-    elif ! docker compose version >/dev/null 2>&1; then
-        need_docker=1
-    fi
-
-    if [ "${need_docker}" -eq 1 ]; then
-        if is_podman_docker_shim; then
-            echo "[WARN] Detected podman-docker shim; installing Docker CE so NVIDIA Container Toolkit & Compose work reliably."
-        fi
-        local repo_flavor="centos"
-        case "${OS_ID}" in
-            rhel)
-                repo_flavor="rhel"
-                ;;
-            fedora)
-                repo_flavor="fedora"
-                ;;
-            centos|rocky|almalinux|ol|*)
-                repo_flavor="centos"
-                ;;
-        esac
-        local docker_repo_url="https://download.docker.com/linux/${repo_flavor}/docker-ce.repo"
-        echo "[info] Configuring Docker CE repository: ${docker_repo_url}"
-        if [ "${DRY_RUN}" -eq 1 ]; then
-            echo "[dry-run] (root) curl -fsSL ${docker_repo_url} -o /etc/yum.repos.d/docker-ce.repo"
-        else
-            run_root curl -fsSL "${docker_repo_url}" -o /etc/yum.repos.d/docker-ce.repo
-        fi
-        run_root "${pkg_mgr}" install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
-        run_root systemctl enable --now docker
-    else
-        echo "[skip] Docker CE and Compose plugin already installed."
-    fi
-
-    if ! command -v nvidia-ctk >/dev/null 2>&1; then
-        local nctk_repo_url="https://nvidia.github.io/libnvidia-container/stable/rpm/nvidia-container-toolkit.repo"
-        echo "[info] Configuring NVIDIA Container Toolkit repository: ${nctk_repo_url}"
-        if [ "${DRY_RUN}" -eq 1 ]; then
-            echo "[dry-run] (root) curl -fsSL ${nctk_repo_url} -o /etc/yum.repos.d/nvidia-container-toolkit.repo"
-        else
-            run_root curl -fsSL "${nctk_repo_url}" -o /etc/yum.repos.d/nvidia-container-toolkit.repo
-        fi
-        run_root "${pkg_mgr}" install -y nvidia-container-toolkit
-    else
-        echo "[skip] nvidia-container-toolkit already installed."
-    fi
-
-    run_root nvidia-ctk runtime configure --runtime=docker
-    run_root systemctl restart docker
-
-    if command -v getenforce >/dev/null 2>&1; then
-        local selinux_mode
-        selinux_mode="$(getenforce 2>/dev/null || echo 'Unknown')"
-        if [ "${selinux_mode}" = "Enforcing" ]; then
-            echo "[info] SELinux is Enforcing: enabling container_use_devices boolean (and docker-compose.yml sets security_opt: label=disable)."
-            if command -v setsebool >/dev/null 2>&1; then
-                run_root setsebool -P container_use_devices on || echo "[WARN] Could not set container_use_devices boolean; continuing."
-            fi
-        fi
-    fi
-
-    echo "[info] Firewall untouched: ZERO external host ports are opened (outbound trycloudflare tunnel only)."
-}
-
-install_debian() {
-    echo "[info] Using package manager: apt-get"
-    run_root apt-get update
-    run_root apt-get install -y curl git ca-certificates gnupg python3
-
-    local need_docker=0
-    if ! command -v docker >/dev/null 2>&1; then
-        need_docker=1
-    elif ! docker compose version >/dev/null 2>&1; then
-        need_docker=1
-    fi
-
-    if [ "${need_docker}" -eq 1 ]; then
-        echo "[info] Installing Docker CE and Compose plugin..."
-        run_root install -m 0755 -d /etc/apt/keyrings
-        local apt_os="ubuntu"
-        if [ "${OS_ID}" = "debian" ]; then
-            apt_os="debian"
-        fi
-        local codename
+    local codename
+    codename="$(read_os_field UBUNTU_CODENAME)"
+    if [ -z "${codename}" ]; then
         codename="$(read_os_field VERSION_CODENAME)"
-        if [ -z "${codename}" ]; then
-            codename="noble"
-        fi
+    fi
+    if [ -z "${codename}" ]; then
+        codename="noble"
+    fi
+
+    local apt_os="ubuntu"
+    if [ "${OS_ID}" = "debian" ]; then
+        apt_os="debian"
+    fi
+
+    if ! command -v docker >/dev/null 2>&1; then
+        echo "[info] Docker not found; installing Docker CE and Compose plugin (${apt_os} ${codename})..."
+        run_root install -m 0755 -d /etc/apt/keyrings
         if [ "${DRY_RUN}" -eq 1 ]; then
-            echo "[dry-run] (root) install Docker APT gpg key & repo (${apt_os} ${codename})"
+            echo "[dry-run] (root) curl -fsSL https://download.docker.com/linux/${apt_os}/gpg -o /etc/apt/keyrings/docker.asc"
+            echo "[dry-run] (root) chmod a+r /etc/apt/keyrings/docker.asc"
+            echo "[dry-run] (root) write /etc/apt/sources.list.d/docker.list (${apt_os} ${codename})"
+            echo "[dry-run] (root) env DEBIAN_FRONTEND=noninteractive apt-get update"
         else
             run_root curl -fsSL "https://download.docker.com/linux/${apt_os}/gpg" -o /etc/apt/keyrings/docker.asc
             run_root chmod a+r /etc/apt/keyrings/docker.asc
             printf 'deb [arch=%s signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/%s %s stable\n' \
                 "$(dpkg --print-architecture)" "${apt_os}" "${codename}" \
                 | run_root tee /etc/apt/sources.list.d/docker.list >/dev/null
-            run_root apt-get update
+            apt_get update
         fi
-        run_root apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+        apt_get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
         run_root systemctl enable --now docker
+    elif ! docker compose version >/dev/null 2>&1; then
+        echo "[info] Docker is installed (e.g. docker.io), but 'docker compose' plugin is missing."
+        echo "[info] Installing docker-compose-v2 without removing the existing Docker daemon..."
+        if [ "${DRY_RUN}" -eq 1 ]; then
+            echo "[dry-run] (root) env DEBIAN_FRONTEND=noninteractive apt-get install -y docker-compose-v2 (fallback: docker-compose-plugin)"
+        else
+            apt_get install -y docker-compose-v2 || apt_get install -y docker-compose-plugin
+        fi
     else
-        echo "[skip] Docker CE and Compose plugin already installed."
+        echo "[skip] Docker and Compose v2 plugin already installed."
     fi
 
     if ! command -v nvidia-ctk >/dev/null 2>&1; then
         echo "[info] Installing NVIDIA Container Toolkit..."
         if [ "${DRY_RUN}" -eq 1 ]; then
-            echo "[dry-run] (root) install NVIDIA Container Toolkit APT gpg key & repo"
+            echo "[dry-run] (root) curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey | gpg --dearmor --yes -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg"
+            echo "[dry-run] (root) write /etc/apt/sources.list.d/nvidia-container-toolkit.list"
+            echo "[dry-run] (root) env DEBIAN_FRONTEND=noninteractive apt-get update"
         else
             run_root install -m 0755 -d /usr/share/keyrings
-            run_root curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey \
-                -o /tmp/nvidia-container-toolkit.gpgkey
-            run_root gpg --dearmor --yes -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg \
-                /tmp/nvidia-container-toolkit.gpgkey
-            rm -f /tmp/nvidia-container-toolkit.gpgkey
+            curl -fsSL https://nvidia.github.io/libnvidia-container/gpgkey \
+                | run_root gpg --dearmor --yes -o /usr/share/keyrings/nvidia-container-toolkit-keyring.gpg
             curl -fsSL https://nvidia.github.io/libnvidia-container/stable/deb/nvidia-container-toolkit.list \
                 | sed 's#deb https://#deb [signed-by=/usr/share/keyrings/nvidia-container-toolkit-keyring.gpg] https://#g' \
                 | run_root tee /etc/apt/sources.list.d/nvidia-container-toolkit.list >/dev/null
-            run_root apt-get update
+            apt_get update
         fi
-        run_root apt-get install -y nvidia-container-toolkit
+        apt_get install -y nvidia-container-toolkit
     else
         echo "[skip] nvidia-container-toolkit already installed."
     fi
 
     run_root nvidia-ctk runtime configure --runtime=docker
     run_root systemctl restart docker
-    echo "[info] Firewall untouched: ZERO external host ports are opened (outbound trycloudflare tunnel only)."
+    echo "[info] Firewall (ufw) untouched: ZERO external host ports are opened (outbound trycloudflare tunnel only)."
 }
 
 if [ "${SKIP_HOST_INSTALL}" -eq 1 ]; then
     echo "[skip] --skip-host-install specified."
-else
-    case "${OS_FAMILY}" in
-        redhat)
-            install_redhat
-            ;;
-        debian)
-            install_debian
-            ;;
-        *)
-            echo "[WARN] Unsupported or unrecognized OS '${OS_PRETTY:-unknown}'. Skipping automatic host package installation."
-            echo "       Please ensure Docker CE, Docker Compose v2, and NVIDIA Container Toolkit are installed, then re-run with --skip-host-install."
-            ;;
-    esac
+elif [ "${IS_UBUNTU_DEBIAN}" -eq 1 ]; then
+    install_ubuntu
 
     target_user="${SUDO_USER:-${USER:-}}"
     if [ -n "${target_user}" ] && [ "${target_user}" != "root" ]; then
         if id -nG "${target_user}" 2>/dev/null | tr ' ' '\n' | grep -qx 'docker'; then
             echo "[skip] User '${target_user}' is already in the 'docker' group."
         else
-            echo "[info] Adding user '${target_user}' to the 'docker' group (re-login to take effect without sudo)."
+            echo "[info] Adding user '${target_user}' to the 'docker' group (re-login to use docker without sudo)."
             run_root usermod -aG docker "${target_user}" || echo "[WARN] Could not add '${target_user}' to docker group."
         fi
     fi
+else
+    echo "[WARN] Skipping automatic host package installation on non-Ubuntu/Debian OS '${OS_PRETTY:-unknown}'."
+    echo "       Please ensure Docker, Docker Compose v2, and NVIDIA Container Toolkit are installed, then re-run with --skip-host-install."
 fi
+
+# Detect whether this shell needs 'sudo docker' (e.g. fresh docker group addition)
+detect_docker_cmd
 
 # ---------------------------------------------------------------------------
 # 3. GPU Passthrough Sanity Check
@@ -400,10 +348,10 @@ fi
 
 if [ "${DRY_RUN}" -eq 1 ]; then
     echo "[dry-run] docker compose version"
-    echo "[dry-run] docker run --rm --gpus all --security-opt=label=disable ${CUDA_BASE_IMAGE_CHECK} nvidia-smi"
+    echo "[dry-run] docker run --rm --gpus all ${CUDA_BASE_IMAGE_CHECK} nvidia-smi"
 else
-    docker compose version
-    if ! docker run --rm --gpus all --security-opt=label=disable "${CUDA_BASE_IMAGE_CHECK}" nvidia-smi; then
+    run_docker compose version
+    if ! run_docker run --rm --gpus all "${CUDA_BASE_IMAGE_CHECK}" nvidia-smi; then
         echo "[WARN] GPU passthrough sanity check failed. Verify NVIDIA drivers & nvidia-ctk runtime configuration."
         echo "       Continuing carefully; container startup may fail if GPU runtime is misconfigured."
     fi
@@ -464,10 +412,10 @@ log_step "6/7 Build & launch Docker Compose stack"
 if [ "${SKIP_BUILD}" -eq 1 ]; then
     echo "[skip] --skip-build specified."
 else
-    run_cmd docker compose -f "${PROJECT_ROOT}/docker-compose.yml" build
+    run_docker compose -f "${PROJECT_ROOT}/docker-compose.yml" build
 fi
 
-run_cmd docker compose -f "${PROJECT_ROOT}/docker-compose.yml" up -d
+run_docker compose -f "${PROJECT_ROOT}/docker-compose.yml" up -d
 
 # ---------------------------------------------------------------------------
 # 7. Wait for Health & Print trycloudflare.com URL
@@ -481,7 +429,12 @@ if [ "${DRY_RUN}" -eq 1 ]; then
     exit 0
 fi
 
-TUNNEL_URL="$("${PROJECT_ROOT}/scripts/tunnel_url.sh" --wait 90)"
+COMPOSE_CMD_FOR_TUNNEL="docker compose"
+if [ "${USE_SUDO_DOCKER}" -eq 1 ]; then
+    COMPOSE_CMD_FOR_TUNNEL="sudo docker compose"
+fi
+
+TUNNEL_URL="$(COMPOSE_CMD="${COMPOSE_CMD_FOR_TUNNEL}" "${PROJECT_ROOT}/scripts/tunnel_url.sh" --wait 90)"
 
 cat <<EOF
 
@@ -495,12 +448,12 @@ cat <<EOF
     - The trycloudflare.com URL is temporary (changes on restart)
       and has NO authentication by default. Do not share widely.
     - All models/outputs persist under ./data/
-    - No host firewall ports were opened.
+    - Ubuntu firewall (ufw) was left untouched; zero ports opened.
 
   Useful commands:
     Check tunnel URL : ./scripts/tunnel_url.sh --once
-    View logs        : docker compose logs -f
-    Stop stack       : docker compose down
+    View logs        : ${COMPOSE_CMD_FOR_TUNNEL} logs -f
+    Stop stack       : ${COMPOSE_CMD_FOR_TUNNEL} down
     Re-run downloads : ./scripts/download_models.sh --precision ${PRECISION}
 ====================================================================
 EOF
